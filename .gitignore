@@ -1,0 +1,8 @@
+# Virtualenv: ricreabili da requirements, decine di GB
+.venv*/
+__pycache__/
+*.pyc
+
+# Log e artefatti di run
+*.log
+*_results.json
