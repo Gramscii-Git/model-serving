@@ -37,6 +37,10 @@ logger = logging.getLogger("docling-extract")
 
 app = FastAPI(title="Docling Extraction", version="2.0")
 
+# Thread della pipeline docling. Il default della libreria e' 4; qui si tiene conto
+# dei core reali lasciando margine ai model server sempre accesi.
+DOCLING_NUM_THREADS = int(os.getenv("DOCLING_NUM_THREADS", str(max(4, (os.cpu_count() or 8) - 4))))
+
 # ---------------------------------------------------------------------------
 # Motore SCANSIONI: dots.mocr (1.7B doc-layout VLM, stronger multilingual),
 # servito da llama.cpp su DOTS_OCR_URL — accurate per-element bboxes (so figure
@@ -506,7 +510,15 @@ def _get_digital_converter() -> DocumentConverter:
         from docling.document_converter import PdfFormatOption
         from docling.datamodel.pipeline_options import PdfPipelineOptions
         from docling.datamodel.base_models import InputFormat
-        opts = PdfPipelineOptions(generate_picture_images=True)
+        from docling.datamodel.accelerator_options import AcceleratorOptions
+        # Il default di docling e' num_threads=4, che su questa macchina (14 core) lascia
+        # ferma la parte CPU della pipeline: rendering pagina, parsing, serializzazione.
+        # Il device resta AUTO, che su Mac risolve a MPS: i modelli neurali (layout,
+        # TableFormer) restano sulla GPU. DOCLING_NUM_THREADS lascia margine agli altri
+        # servizi sempre accesi, che devono restare reattivi durante un'estrazione.
+        opts = PdfPipelineOptions(
+            generate_picture_images=True,
+            accelerator_options=AcceleratorOptions(num_threads=DOCLING_NUM_THREADS))
         _digital_converter = DocumentConverter(
             format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=opts)})
     return _digital_converter
