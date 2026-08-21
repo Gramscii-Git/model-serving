@@ -193,9 +193,11 @@ def _html_table_to_md(html: str) -> str:
     return "\n".join(out)
 
 
-def _dots_page_to_md(layout_text: str, img, page_idx: int) -> tuple[str, int]:
+def _dots_page_to_md(layout_text: str, img, page_idx: int) -> tuple[str, list]:
     """Turn one page's dots.ocr layout JSON into markdown; crop Picture bboxes
-    from `img` and embed them as data: URLs. Returns (markdown, figure_count)."""
+    from `img` and embed them as data: URLs. Returns (markdown, figures), each
+    figure carrying its page and its bbox in page coordinates — the physical
+    provenance, in the same order the images appear inline."""
     match = re.search(r"\[\s*\{.*\}\s*\]", layout_text, re.DOTALL)
     if not match:
         return layout_text.strip(), 0
@@ -215,7 +217,7 @@ def _dots_page_to_md(layout_text: str, img, page_idx: int) -> tuple[str, int]:
         if my > height * 1.2:
             sy = height / my
 
-    parts, figures = [], 0
+    parts, figures = [], []
     for e in elements:
         cat = e.get("category")
         text = (e.get("text") or "").strip()
@@ -243,8 +245,8 @@ def _dots_page_to_md(layout_text: str, img, page_idx: int) -> tuple[str, int]:
             buf = io.BytesIO()
             img.crop((x1, y1, x2, y2)).save(buf, format="PNG")
             b64 = base64.b64encode(buf.getvalue()).decode()
-            figures += 1
-            parts.append(f"![Figura {page_idx + 1}.{figures}](data:image/png;base64,{b64})")
+            figures.append({"page": page_idx + 1, "bbox": [x1, y1, x2, y2]})
+            parts.append(f"![Figura {page_idx + 1}.{len(figures)}](data:image/png;base64,{b64})")
         elif text:  # Text, List-item, Caption, Footnote
             parts.append(text)
     return "\n\n".join(parts), figures
@@ -443,7 +445,7 @@ def _dots_extract(pdf_bytes: bytes) -> tuple[str, int, int]:
     segmenti (vedi _dots_segments_for_page) e riconcatenate come UNA pagina. Returns
     (markdown, page_count, figure_count) — page_count = pagine reali, non segmenti."""
     pdf = pdfium.PdfDocument(pdf_bytes)
-    pages, total_figs = [], 0
+    pages, all_figures = [], []
     try:
         for index in range(len(pdf)):
             page = pdf[index]
@@ -454,11 +456,11 @@ def _dots_extract(pdf_bytes: bytes) -> tuple[str, int, int]:
                 text = _dots_infer(image, temperature=0.1, top_p=0.9)  # sampling nativo dots
                 md, figs = _dots_page_to_md(text, image, index)
                 seg_md.append(md)
-                total_figs += figs
+                all_figures.extend(figs)
             pages.append("\n\n".join(seg_md))
     finally:
         pdf.close()
-    return "\n\n".join(pages), len(pages), total_figs
+    return "\n\n".join(pages), len(pages), all_figures
 
 
 # ---------------------------------------------------------------------------
@@ -535,8 +537,11 @@ def _docling_extract_page(pdf_path: str, pno: int) -> tuple[str, int]:
     return doc.export_to_markdown(image_mode=ImageRefMode.EMBEDDED), len(doc.pictures)
 
 
-def _docling_extract_document(pdf_bytes: bytes) -> tuple[str, int, int]:
-    """Markdown dell'INTERO PDF in una sola conversione (tabelle GFM, figure data-URI).
+def _docling_extract_document(pdf_bytes: bytes) -> tuple[str, int, list]:
+    """Markdown dell'INTERO PDF in una sola conversione (tabelle GFM, figure data-URI),
+    più la lista delle figure con pagina e bbox — la provenienza fisica di ciascuna,
+    nello stesso ordine in cui compaiono inline nel markdown. Il bbox arriva dal prov
+    di docling in coordinate pagina (origine in alto a sinistra).
     Usata dal path sincrono /extract (mode=text/auto su PDF digitali): qui non serve
     checkpoint per pagina come in /book/page, quindi una conversione unica evita di
     ripagare il caricamento del modello per ogni pagina. `DocumentStream` legge i byte
@@ -547,7 +552,18 @@ def _docling_extract_document(pdf_bytes: bytes) -> tuple[str, int, int]:
     src = DocumentStream(name="doc.pdf", stream=io.BytesIO(pdf_bytes))
     doc = _get_digital_converter().convert(src).document
     md = doc.export_to_markdown(image_mode=ImageRefMode.EMBEDDED)
-    return md, doc.num_pages(), len(doc.pictures)
+    figures = []
+    for picture in doc.pictures:
+        page, bbox = None, None
+        if picture.prov:
+            prov = picture.prov[0]
+            page = prov.page_no
+            box = prov.bbox.to_top_left_origin(
+                doc.pages[prov.page_no].size.height
+            )
+            bbox = [round(box.l), round(box.t), round(box.r), round(box.b)]
+        figures.append({"page": page, "bbox": bbox})
+    return md, doc.num_pages(), figures
 
 
 class ExtractRequest(BaseModel):
@@ -688,7 +704,9 @@ def book_page(req: BookPageRequest):
         pdf.close()
     text = _dots_infer(image, temperature=0.0)
     md, figs = _dots_page_to_md(text, image, req.page)
-    return {"markdown": md, "figures": figs, "engine": "dots.ocr"}
+    # /book/page keeps its count contract: the book flow never uses the
+    # provenance, and a consumer typed against a number must keep a number.
+    return {"markdown": md, "figures": len(figs), "engine": "dots.ocr"}
 
 
 @app.post("/book/close")
