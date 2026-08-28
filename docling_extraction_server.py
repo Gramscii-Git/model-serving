@@ -18,10 +18,13 @@ import base64
 import io
 import json
 import logging
+import math
 import os
 import re
 import tempfile
+from dataclasses import dataclass
 from html.parser import HTMLParser
+from pathlib import Path
 from typing import Optional
 
 import fitz  # PyMuPDF — fast text-layer + embedded-image extraction for DIGITAL PDFs
@@ -75,25 +78,40 @@ DOTS_WIDE_RATIO = float(os.getenv("DOTS_SPLIT_RATIO", "1.3"))
 # piccolo (era 8192) le pagine dense troncavano; ora _dots_infer fallisce forte
 # su finish_reason='length' invece di ricadere in silenzio (verificato 2026-07-23).
 DOTS_MAX_TOKENS = int(os.getenv("DOTS_MAX_TOKENS", "24000"))
-# Official `prompt_layout_all_en` (rednote-hilab/dots.ocr utils/prompts.py),
-# VERBATIM. The model is trained on this exact prompt — paraphrasing degrades
-# output. The "no translation" constraint also matches our ingestion rule.
-DOTS_PROMPT = os.getenv("DOTS_PROMPT", (
-    "Please output the layout information from the PDF image, including each layout "
-    "element's bbox, its category, and the corresponding text content within the bbox.\n\n"
-    "1. Bbox format: [x1, y1, x2, y2]\n\n"
-    "2. Layout Categories: The possible categories are ['Caption', 'Footnote', 'Formula', "
-    "'List-item', 'Page-footer', 'Page-header', 'Picture', 'Section-header', 'Table', 'Text', 'Title'].\n\n"
-    "3. Text Extraction & Formatting Rules:\n"
-    "    - Picture: For the 'Picture' category, the text field should be omitted.\n"
-    "    - Formula: Format its text as LaTeX.\n"
-    "    - Table: Format its text as HTML.\n"
-    "    - All Others (Text, Title, etc.): Format their text as Markdown.\n\n"
-    "4. Constraints:\n"
-    "    - The output text must be the original text from the image, with no translation.\n"
-    "    - All layout elements must be sorted according to human reading order.\n\n"
-    "5. Final Output: The entire output must be a single JSON object."
-))
+
+# Un secondo lettore per le sole regioni che dots classifica come Picture
+# senza trascriverne niente. Misurato (2026-08-28) su una scansione con
+# carta d'identità e tessera sanitaria: dots trascrive il primo riquadro e
+# chiama figure gli altri due, che contengono il retro della carta e la
+# tessera — 12 valori su 17 letti da dots, 16 dal secondo lettore, e nessun
+# valore sfugge a entrambi. Sui soli ritagli costa 7s contro i 4s di dots.
+# Vuoto: le figure restano figure e il servizio si comporta come prima.
+# Impostato, un lettore che non risponde è un errore: nessun fallback
+# silenzioso fra motori, come per il resto di questo file.
+NARRATOR_URL = os.getenv("NARRATOR_URL", "")
+# Quello che il prompt fa dire quando nel ritaglio non c'è testo.
+NARRATOR_NOTHING = "NO TEXT"
+# La card di Qwen3.5-4B con il thinking spento, che è come lo serve SDG.
+NARRATOR_SAMPLING = {
+    "temperature": 0.7, "top_k": 20, "top_p": 0.8, "min_p": 0.0,
+    "presence_penalty": 1.5, "repeat_penalty": 1.0, "seed": 0,
+}
+NARRATOR_MAX_TOKENS = int(os.getenv("NARRATOR_MAX_TOKENS", "2000"))
+PROMPTS_DIR = Path(__file__).with_name("prompts")
+
+
+def _prompt(name: str, values: dict[str, str]) -> str:
+    template = (PROMPTS_DIR / name).read_text(encoding="utf-8")
+    placeholders = set(re.findall(r"\{[a-z_]+\}", template))
+    expected = {"{" + key + "}" for key in values}
+    if placeholders != expected:
+        raise RuntimeError(
+            f"{name} placeholders are {sorted(placeholders)}, "
+            f"expected {sorted(expected)}"
+        )
+    return template.format(**values)
+
+
 def _resize_for_dots(img):
     """Applica la RICETTA dots al render di pagina: scala sqrt(target/(W*H))
     SOLO se il nativo supera DOTS_TARGET_PIXELS (mai upscale), aspect ratio
@@ -106,7 +124,28 @@ def _resize_for_dots(img):
     return img
 
 
-def _dots_infer(img, *, temperature: float, top_p: Optional[float] = None) -> str:
+def _collect(choice: dict, scores: Optional[list]) -> None:
+    """I token del modello con la loro probabilità, in coda a `scores`.
+
+    Concatenati, i token SONO l'uscita grezza del modello: un valore letto
+    si ritrova lì dentro, e i token che lo coprono dicono quanto il modello
+    era sicuro di averlo letto. Silenzioso quando nessuno le ha chieste."""
+    if scores is None:
+        return
+    content = ((choice.get("logprobs") or {}).get("content")) or []
+    for token in content:
+        text = token.get("token")
+        logprob = token.get("logprob")
+        if text is None or logprob is None:
+            continue
+        scores.append({"text": text, "confidence": math.exp(logprob)})
+
+
+def _dots_infer(
+    img, *, temperature: float, source_language: str,
+    output_language: str, category: str, top_p: Optional[float] = None,
+    scores: Optional[list] = None,
+) -> str:
     """Una chiamata layout a dots.mocr via HTTP (llama.cpp su DOTS_OCR_URL).
     VINCOLO: image_url PRIMA del testo nel content array — il modello è
     allenato con i token immagine in testa al turno utente; col testo prima
@@ -117,9 +156,18 @@ def _dots_infer(img, *, temperature: float, top_p: Optional[float] = None) -> st
     payload = {
         "temperature": temperature,
         "max_tokens": DOTS_MAX_TOKENS,
+        # Quanto il modello era sicuro di ogni token, nella stessa chiamata
+        # e senza costo: è l'unico modo che un lettore locale ha di dire
+        # quali campi non ha capito, e senza di esso una lettura senza
+        # errori e una piena di errori si presentano identiche.
+        **({"logprobs": True, "top_logprobs": 1} if scores is not None else {}),
         "messages": [{"role": "user", "content": [
             {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
-            {"type": "text", "text": DOTS_PROMPT},
+            {"type": "text", "text": _prompt("dots_layout.md", {
+                "source_language": source_language,
+                "output_language": output_language,
+                "category": category,
+            })},
         ]}],
     }
     if top_p is not None:
@@ -138,6 +186,7 @@ def _dots_infer(img, *, temperature: float, top_p: Optional[float] = None) -> st
     # senza questo controllo il JSON di layout troncato faceva fallire il parse a valle,
     # che ricadeva silenziosamente sul testo grezzo troncato. Falliamo forte indicando la
     # leva: il server :8016 deve girare al contesto nativo del modello (-c 32768).
+    _collect(choice, scores)
     if choice.get("finish_reason") == "length":
         raise RuntimeError(
             "dots.mocr output TRONCATO (finish_reason=length): la pagina ha saturato il "
@@ -193,18 +242,71 @@ def _html_table_to_md(html: str) -> str:
     return "\n".join(out)
 
 
-def _dots_page_to_md(layout_text: str, img, page_idx: int) -> tuple[str, list]:
+def _narrator_reads(crop, *, source_language: str, output_language: str,
+                    category: str, scores: Optional[list] = None) -> str:
+    """Il testo di un ritaglio che il lettore di layout ha lasciato muto.
+
+    Chiamato solo sulle regioni che dots ha chiamato Picture senza
+    trascriverle: il layout resta suo, la lettura di quelle regioni passa a
+    un modello che le legge. Stringa vuota quando nessun narratore è
+    configurato o quando nel ritaglio non c'è testo."""
+    if not NARRATOR_URL:
+        return ""
+    buf = io.BytesIO()
+    crop.save(buf, format="PNG")
+    b64 = base64.b64encode(buf.getvalue()).decode()
+    payload = {
+        **NARRATOR_SAMPLING,
+        "max_tokens": NARRATOR_MAX_TOKENS,
+        **({"logprobs": True, "top_logprobs": 1} if scores is not None else {}),
+        "messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
+            {"type": "text", "text": _prompt("picture_transcription.md", {
+                "source_language": source_language,
+                "output_language": output_language,
+                "category": category,
+            })},
+        ]}],
+    }
+    try:
+        resp = httpx.post(
+            f"{NARRATOR_URL}/chat/completions", timeout=600.0, json=payload
+        )
+        resp.raise_for_status()
+        choice = resp.json()["choices"][0]
+    except Exception as error:
+        raise HTTPException(
+            status_code=502,
+            detail=f"il secondo lettore non ha risposto: {error}",
+        ) from error
+    if choice.get("finish_reason") == "length":
+        raise HTTPException(
+            status_code=502,
+            detail="il secondo lettore ha esaurito i token su un ritaglio",
+        )
+    said = (choice["message"]["content"] or "").strip()
+    if said == NARRATOR_NOTHING:
+        return ""
+    _collect(choice, scores)
+    return said
+
+
+def _dots_page_to_md(
+    layout_text: str, img, page_idx: int, *,
+    source_language: str = "", output_language: str = "", category: str = "",
+    scores: Optional[list] = None,
+) -> tuple[str, list, list, list]:
     """Turn one page's dots.ocr layout JSON into markdown; crop Picture bboxes
     from `img` and embed them as data: URLs. Returns (markdown, figures), each
     figure carrying its page and its bbox in page coordinates — the physical
     provenance, in the same order the images appear inline."""
     match = re.search(r"\[\s*\{.*\}\s*\]", layout_text, re.DOTALL)
     if not match:
-        return layout_text.strip(), 0
+        return layout_text.strip(), [], [], []
     try:
         elements = json.loads(match.group(0))
     except Exception:
-        return layout_text.strip(), 0
+        return layout_text.strip(), [], [], []
 
     width, height = img.size
     boxes = [e["bbox"] for e in elements if e.get("bbox")]
@@ -217,7 +319,14 @@ def _dots_page_to_md(layout_text: str, img, page_idx: int) -> tuple[str, list]:
         if my > height * 1.2:
             sy = height / my
 
-    parts, figures = [], []
+    def scaled(raw):
+        x1, y1, x2, y2 = (
+            int(raw[0] * sx), int(raw[1] * sy),
+            int(raw[2] * sx), int(raw[3] * sy),
+        )
+        return [max(0, x1), max(0, y1), min(width, x2), min(height, y2)]
+
+    parts, figures, tables, formulas = [], [], [], []
     for e in elements:
         cat = e.get("category")
         text = (e.get("text") or "").strip()
@@ -231,25 +340,63 @@ def _dots_page_to_md(layout_text: str, img, page_idx: int) -> tuple[str, list]:
             # dots.ocr may already wrap the LaTeX in $…$ or $$…$$ — strip any
             # existing delimiters, then emit one clean display block for KaTeX.
             f = text.strip().strip("$").strip()
-            if f:
-                parts.append(f"$$\n{f}\n$$")
+            if not f or not e.get("bbox"):
+                raise HTTPException(
+                    status_code=422,
+                    detail="dots.ocr returned an incomplete formula",
+                )
+            parts.append(f"$$\n{f}\n$$")
+            formulas.append({
+                "page": page_idx + 1,
+                "bbox": scaled(e["bbox"]),
+                "content": f,
+                "source": f,
+            })
         elif cat == "Table":
+            if not text or not e.get("bbox"):
+                raise HTTPException(
+                    status_code=422,
+                    detail="dots.ocr returned an incomplete table",
+                )
             parts.append(_html_table_to_md(text) if "<" in text else text)
-        elif cat == "Picture" and e.get("bbox"):
-            b = e["bbox"]
-            x1, y1, x2, y2 = int(b[0] * sx), int(b[1] * sy), int(b[2] * sx), int(b[3] * sy)
-            x1, y1 = max(0, x1), max(0, y1)
-            x2, y2 = min(width, x2), min(height, y2)
+            tables.append({
+                "page": page_idx + 1,
+                "bbox": scaled(e["bbox"]),
+                "caption": None,
+                "header_rows": 1,
+            })
+        elif cat == "Picture":
+            if not e.get("bbox"):
+                raise HTTPException(
+                    status_code=422,
+                    detail="dots.ocr returned an unlocated picture",
+                )
+            x1, y1, x2, y2 = scaled(e["bbox"])
             if x2 - x1 < 8 or y2 - y1 < 8:
                 continue
+            crop = img.crop((x1, y1, x2, y2))
             buf = io.BytesIO()
-            img.crop((x1, y1, x2, y2)).save(buf, format="PNG")
+            crop.save(buf, format="PNG")
             b64 = base64.b64encode(buf.getvalue()).decode()
             figures.append({"page": page_idx + 1, "bbox": [x1, y1, x2, y2]})
             parts.append(f"![Figura {page_idx + 1}.{len(figures)}](data:image/png;base64,{b64})")
+            # Una regione che il layout ha chiamato figura senza trascriverla
+            # è testo che nessuno ha letto: su una scansione di documenti
+            # d'identità sono il retro della carta e la tessera sanitaria.
+            # La figura resta, perché è la provenienza; il testo si aggiunge.
+            if not text:
+                read = _narrator_reads(
+                    crop,
+                    source_language=source_language,
+                    output_language=output_language,
+                    category=category,
+                    scores=scores,
+                )
+                if read:
+                    parts.append(read)
         elif text:  # Text, List-item, Caption, Footnote
             parts.append(text)
-    return "\n\n".join(parts), figures
+    return "\n\n".join(parts), figures, tables, formulas
 
 
 def _dots_segments_for_page(page) -> list:
@@ -329,19 +476,14 @@ _FORM_SCHEMA = {
 }
 
 
-def _annotation_prompt(source_language: str, output_language: str) -> str:
-    """Istruzioni per l'annotazione del modulo. La lingua va DICHIARATA qui: l'API OCR
-    non ha un parametro `language` (è multilingue nativa), quindi senza questo il
-    modello sceglie da sé come rendere etichette e valori."""
-    return (
-        f"This is a FILLED-IN paper form written in {source_language}. "
-        f"Extract EVERY field in the order it appears on the paper. "
-        f"Write section titles and labels in {output_language}; keep the handwritten "
-        f"values VERBATIM as written, without correcting or translating them. "
-        "The label is only the printed caption — never put the written value in the label. "
-        "Keep fields that are blank on paper, with an empty value. "
-        "For hard-to-read handwriting write your best reading anyway: a human will correct it."
-    )
+def _annotation_prompt(
+    source_language: str, output_language: str, category: str,
+) -> str:
+    return _prompt("form_annotation.md", {
+        "source_language": source_language,
+        "output_language": output_language,
+        "category": category,
+    })
 
 
 def _json_to_dsl(dati: dict) -> str:
@@ -365,9 +507,31 @@ def _json_to_dsl(dati: dict) -> str:
     return "\n".join(righe)
 
 
-def _mistral_extract(pdf_bytes: bytes, api_key: str, *, annota_modulo: bool = False,
-                     source_language: str = "italian",
-                     output_language: str = "italian") -> tuple[str, int, dict]:
+def _mistral_bbox(item) -> list[int] | None:
+    values = [
+        getattr(item, "top_left_x", None),
+        getattr(item, "top_left_y", None),
+        getattr(item, "bottom_right_x", None),
+        getattr(item, "bottom_right_y", None),
+    ]
+    if all(value is None for value in values):
+        return None
+    if any(not isinstance(value, (int, float)) for value in values):
+        raise HTTPException(
+            status_code=502, detail="Mistral OCR returned an incomplete bounding box"
+        )
+    return [round(value) for value in values]
+
+
+def _mistral_extract(
+    pdf_bytes: bytes,
+    api_key: str,
+    *,
+    source_language: str,
+    output_language: str,
+    category: str,
+    annota_modulo: bool = False,
+) -> tuple[str, int, dict, list, list, list]:
     """OCR via Mistral Document AI. Ritorna (markdown, n_pagine, diagnostica).
 
     Parametri scelti per i MODULI:
@@ -392,7 +556,9 @@ def _mistral_extract(pdf_bytes: bytes, api_key: str, *, annota_modulo: bool = Fa
         # separato non serve. La lingua si dichiara nel prompt perché l'API non ha un
         # parametro dedicato.
         extra["document_annotation_format"] = _FORM_SCHEMA
-        extra["document_annotation_prompt"] = _annotation_prompt(source_language, output_language)
+        extra["document_annotation_prompt"] = _annotation_prompt(
+            source_language, output_language, category
+        )
     try:
         risposta = client.ocr.process(
             model=MISTRAL_OCR_MODEL,
@@ -402,7 +568,7 @@ def _mistral_extract(pdf_bytes: bytes, api_key: str, *, annota_modulo: bool = Fa
             },
             include_blocks=True,
             confidence_scores_granularity="page",
-            include_image_base64=False,
+            include_image_base64=True,
             **extra,
         )
     except Exception as e:  # noqa: BLE001
@@ -410,9 +576,64 @@ def _mistral_extract(pdf_bytes: bytes, api_key: str, *, annota_modulo: bool = Fa
 
     pagine = getattr(risposta, "pages", None) or []
     parti, blocchi, confidenze, tabelle = [], 0, [], 0
+    figures, tables, formulas = [], [], []
     for pg in pagine:
-        parti.append(getattr(pg, "markdown", "") or "")
-        blocchi += len(getattr(pg, "blocks", None) or [])
+        page_index = getattr(pg, "index", None)
+        if not isinstance(page_index, int):
+            raise HTTPException(
+                status_code=502, detail="Mistral OCR returned a page without an index"
+            )
+        page = page_index + 1
+        markdown = getattr(pg, "markdown", "") or ""
+        for image in getattr(pg, "images", None) or []:
+            image_id = getattr(image, "id", "")
+            encoded = getattr(image, "image_base64", None)
+            if not image_id or not isinstance(encoded, str) or not encoded:
+                raise HTTPException(status_code=502,
+                                    detail="Mistral OCR omitted an extracted image")
+            suffix = Path(image_id).suffix.lower()
+            media = {".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+                     ".png": "image/png", ".webp": "image/webp"}.get(suffix)
+            if media is None:
+                raise HTTPException(status_code=502,
+                                    detail=f"Mistral OCR returned unsupported image {image_id}")
+            data_url = encoded if encoded.startswith("data:") else f"data:{media};base64,{encoded}"
+            markdown, replaced = re.subn(
+                rf"(\]\(){re.escape(image_id)}(\))", rf"\g<1>{data_url}\g<2>",
+                markdown,
+            )
+            if replaced != 1:
+                raise HTTPException(status_code=502,
+                                    detail=f"Mistral OCR did not place image {image_id}")
+            figures.append({
+                "page": page,
+                "bbox": _mistral_bbox(image),
+            })
+        parti.append(markdown)
+        page_blocks = getattr(pg, "blocks", None) or []
+        blocchi += len(page_blocks)
+        for block in page_blocks:
+            kind = getattr(block, "type", "")
+            if kind not in {"table", "equation"}:
+                continue
+            physical = {
+                "page": page,
+                "bbox": _mistral_bbox(block),
+            }
+            if kind == "table":
+                tables.append({**physical, "caption": None, "header_rows": 1})
+            else:
+                content = getattr(block, "content", "") or ""
+                if not isinstance(content, str) or not content.strip():
+                    raise HTTPException(
+                        status_code=502,
+                        detail="Mistral OCR returned an empty equation block",
+                    )
+                formulas.append({
+                    **physical,
+                    "content": content.strip(),
+                    "source": content.strip(),
+                })
         tabelle += len(getattr(pg, "tables", None) or [])
         cs = getattr(pg, "confidence_scores", None)
         media = getattr(cs, "average_page_confidence_score", None) if cs else None
@@ -436,16 +657,23 @@ def _mistral_extract(pdf_bytes: bytes, api_key: str, *, annota_modulo: bool = Fa
             # non avesse campi.
             diag["form_dsl"] = ""
             diag["annotation_error"] = "document_annotation vuota"
-    return "\n\n".join(x for x in parti if x.strip()), len(pagine), diag
+    return ("\n\n".join(x for x in parti if x.strip()), len(pagine), diag,
+            figures, tables, formulas)
 
 
-def _dots_extract(pdf_bytes: bytes) -> tuple[str, int, int]:
+def _dots_extract(
+    pdf_bytes: bytes, source_language: str, output_language: str, category: str,
+) -> tuple[str, int, list, list, list, dict]:
     """Full scan extraction with dots.mocr. Renders each page, runs layout, and
     assembles markdown + figure crops. Le pagine larghe (doppia A4) sono lette in due
     segmenti (vedi _dots_segments_for_page) e riconcatenate come UNA pagina. Returns
     (markdown, page_count, figure_count) — page_count = pagine reali, non segmenti."""
     pdf = pdfium.PdfDocument(pdf_bytes)
-    pages, all_figures = [], []
+    pages, all_figures, all_tables, all_formulas = [], [], [], []
+    # Ogni token che i due lettori hanno prodotto, in ordine, con quanto ne
+    # erano sicuri. Concatenati sono la loro uscita grezza, in cui un valore
+    # si ritrova: è così che a valle si sa quali campi guardare.
+    scores: list = []
     try:
         for index in range(len(pdf)):
             page = pdf[index]
@@ -453,14 +681,47 @@ def _dots_extract(pdf_bytes: bytes) -> tuple[str, int, int]:
             page.close()
             seg_md = []
             for image in segments:
-                text = _dots_infer(image, temperature=0.1, top_p=0.9)  # sampling nativo dots
-                md, figs = _dots_page_to_md(text, image, index)
+                # Greedy, come l'altra chiamata a questo stesso modello:
+                # misurato su tre scansioni di documenti d'identità, a
+                # temperature 0 la lettura è riproducibile al byte, a 0.1
+                # cambia a ogni corsa e cambia SOLO le coordinate dei
+                # riquadri — il testo letto è identico. Irriproducibilità
+                # senza guadagno.
+                text = _dots_infer(
+                    image, temperature=0.0,
+                    source_language=source_language,
+                    output_language=output_language,
+                    category=category,
+                    scores=scores,
+                )
+                md, figs, tables, formulas = _dots_page_to_md(
+                    text, image, index,
+                    source_language=source_language,
+                    output_language=output_language,
+                    category=category,
+                    scores=scores,
+                )
                 seg_md.append(md)
                 all_figures.extend(figs)
+                all_tables.extend(tables)
+                all_formulas.extend(formulas)
             pages.append("\n\n".join(seg_md))
     finally:
         pdf.close()
-    return "\n\n".join(pages), len(pages), all_figures
+    at, spans = 0, []
+    for token in scores:
+        spans.append({
+            "text": token["text"],
+            "confidence": token["confidence"],
+            "start_index": at,
+        })
+        at += len(token["text"])
+    confidence = {
+        "text": "".join(token["text"] for token in scores),
+        "tokens": spans,
+    }
+    return ("\n\n".join(pages), len(pages), all_figures, all_tables,
+            all_formulas, confidence)
 
 
 # ---------------------------------------------------------------------------
@@ -495,10 +756,10 @@ def _is_digital(pdf_bytes: bytes, sample_pages: int = 5,
         doc.close()
 
 
-_digital_converter: "DocumentConverter | None" = None
+_document_converter: "DocumentConverter | None" = None
 
 
-def _get_digital_converter() -> DocumentConverter:
+def _get_document_converter() -> DocumentConverter:
     """Docling con TableFormer per il ramo DIGITALE (2026-07-29): `get_text('blocks')`
     scollegava le celle dalle intestazioni — misurato su INVALSI p22, anni e regioni
     separati dai valori — e `find_tables()` di PyMuPDF non e' un'alternativa (celle vuote
@@ -507,8 +768,8 @@ def _get_digital_converter() -> DocumentConverter:
     `generate_picture_images=True` fa emettere le figure come data-URI in
     `export_to_markdown` — stesso formato del ramo dots.ocr, stesso contratto verso
     `persistEmbeddedImagesToDb` a valle."""
-    global _digital_converter
-    if _digital_converter is None:
+    global _document_converter
+    if _document_converter is None:
         from docling.document_converter import PdfFormatOption
         from docling.datamodel.pipeline_options import PdfPipelineOptions
         from docling.datamodel.base_models import InputFormat
@@ -520,10 +781,11 @@ def _get_digital_converter() -> DocumentConverter:
         # servizi sempre accesi, che devono restare reattivi durante un'estrazione.
         opts = PdfPipelineOptions(
             generate_picture_images=True,
+            do_formula_enrichment=True,
             accelerator_options=AcceleratorOptions(num_threads=DOCLING_NUM_THREADS))
-        _digital_converter = DocumentConverter(
+        _document_converter = DocumentConverter(
             format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=opts)})
-    return _digital_converter
+    return _document_converter
 
 
 def _docling_extract_page(pdf_path: str, pno: int) -> tuple[str, int]:
@@ -533,15 +795,81 @@ def _docling_extract_page(pdf_path: str, pno: int) -> tuple[str, int]:
     conserva il checkpoint/resume atomico già costruito per il ramo dots.ocr — una
     tabella a cavallo di due pagine resta divisa, com'era già prima di questo fix."""
     from docling_core.types.doc.base import ImageRefMode
-    doc = _get_digital_converter().convert(pdf_path, page_range=(pno + 1, pno + 1)).document
+    doc = _get_document_converter().convert(pdf_path, page_range=(pno + 1, pno + 1)).document
     return doc.export_to_markdown(image_mode=ImageRefMode.EMBEDDED), len(doc.pictures)
 
 
-def _docling_extract_document(pdf_bytes: bytes) -> tuple[str, int, list]:
+def _where(item, doc, paginated: bool = True) -> dict:
+    """An element's page and bbox, in page coordinates with the origin at the
+    top left. Empty when docling recorded no provenance: the block stays,
+    without pretending to know where it came from."""
+    if not paginated or not item.prov:
+        return {"page": None, "bbox": None}
+    prov = item.prov[0]
+    if prov.page_no not in doc.pages:
+        return {"page": None, "bbox": None}
+    box = prov.bbox.to_top_left_origin(doc.pages[prov.page_no].size.height)
+    return {"page": prov.page_no,
+            "bbox": [round(box.l), round(box.t), round(box.r), round(box.b)]}
+
+
+def _header_rows(table) -> int:
+    """How many rows at the top of a table are its head.
+
+    Markdown can express exactly ONE — the row above the dashes — while a
+    statistical table usually has two: "Paesi" spanning the columns, and the
+    country names under it. Downstream a table too long for one chunk is cut,
+    and every piece has to carry the WHOLE head: a row of numbers without the
+    country it belongs to is not a shorter answer, it is a different one.
+
+    `end_row_offset_idx` is exclusive, so the maximum IS the count."""
+    heads = [c.end_row_offset_idx for c in table.data.table_cells if c.column_header]
+    return max(heads) if heads else 1
+
+
+def _docling_elements(doc, paginated: bool = True) -> tuple[list, list, list]:
+    from docling_core.types.doc import DocItemLabel
+
+    figures = [_where(picture, doc, paginated) for picture in doc.pictures]
+    tables = [{**_where(table, doc, paginated),
+               "caption": table.caption_text(doc) or None,
+               "header_rows": _header_rows(table)}
+              for table in doc.tables]
+    formulas = []
+    for item in doc.texts:
+        if item.label != DocItemLabel.FORMULA:
+            continue
+        raw_content = item.text
+        if not isinstance(raw_content, str):
+            raw_content = ""
+        content = raw_content.strip()
+        if not content or "formula-not-decoded" in content:
+            raise HTTPException(
+                status_code=422, detail="Docling could not decode a detected formula"
+            )
+        source = item.orig.strip() if isinstance(item.orig, str) else ""
+        if not source:
+            raise HTTPException(
+                status_code=422,
+                detail="Docling could not preserve a detected formula source",
+            )
+        formulas.append({
+            **_where(item, doc, paginated),
+            "content": content,
+            "source": source,
+        })
+    return figures, tables, formulas
+
+
+def _docling_extract_document(pdf_bytes: bytes) -> tuple[str, int, list, list, list]:
     """Markdown dell'INTERO PDF in una sola conversione (tabelle GFM, figure data-URI),
-    più la lista delle figure con pagina e bbox — la provenienza fisica di ciascuna,
-    nello stesso ordine in cui compaiono inline nel markdown. Il bbox arriva dal prov
-    di docling in coordinate pagina (origine in alto a sinistra).
+    plus one list for the figures and one for the tables, each carrying page and
+    bbox — the physical provenance of each block, in the same order they appear
+    inline in the markdown, which is how the lists are married downstream.
+    A table also carries the caption ITS AUTHOR WROTE ("Tavola 1.1 Indici della
+    produzione manifatturiera..."), which downstream is the only thing that says
+    what a grid of numbers is about and which no model may invent, and how many
+    rows at the top are its head, which markdown alone cannot say.
     Usata dal path sincrono /extract (mode=text/auto su PDF digitali): qui non serve
     checkpoint per pagina come in /book/page, quindi una conversione unica evita di
     ripagare il caricamento del modello per ogni pagina. `DocumentStream` legge i byte
@@ -550,20 +878,53 @@ def _docling_extract_document(pdf_bytes: bytes) -> tuple[str, int, list]:
     from docling.datamodel.base_models import DocumentStream
     from docling_core.types.doc.base import ImageRefMode
     src = DocumentStream(name="doc.pdf", stream=io.BytesIO(pdf_bytes))
-    doc = _get_digital_converter().convert(src).document
+    doc = _get_document_converter().convert(src).document
     md = doc.export_to_markdown(image_mode=ImageRefMode.EMBEDDED)
-    figures = []
-    for picture in doc.pictures:
-        page, bbox = None, None
-        if picture.prov:
-            prov = picture.prov[0]
-            page = prov.page_no
-            box = prov.bbox.to_top_left_origin(
-                doc.pages[prov.page_no].size.height
-            )
-            bbox = [round(box.l), round(box.t), round(box.r), round(box.b)]
-        figures.append({"page": page, "bbox": bbox})
-    return md, doc.num_pages(), figures
+    figures, tables, formulas = _docling_elements(doc)
+    return md, doc.num_pages(), figures, tables, formulas
+
+
+def _docling_extract_file(data: bytes, filename: str) -> tuple[str, list, list, list]:
+    from docling.datamodel.base_models import DocumentStream
+    from docling_core.types.doc.base import ImageRefMode
+
+    source = DocumentStream(name=filename, stream=io.BytesIO(data))
+    doc = _get_document_converter().convert(source).document
+    markdown = doc.export_to_markdown(image_mode=ImageRefMode.EMBEDDED)
+    figures, tables, formulas = _docling_elements(doc, paginated=False)
+    if Path(filename).suffix.lower() == ".xlsx":
+        formula_markdown, formulas = _xlsx_formulas(data)
+        if formula_markdown:
+            markdown = f"{markdown}\n\n{formula_markdown}"
+    return markdown, figures, tables, formulas
+
+
+def _xlsx_formulas(data: bytes) -> tuple[str, list]:
+    from openpyxl import load_workbook
+
+    workbook = load_workbook(io.BytesIO(data), data_only=False, read_only=True)
+    markdown: list[str] = []
+    formulas: list[dict] = []
+    try:
+        for sheet in workbook.worksheets:
+            found = [cell for row in sheet.iter_rows() for cell in row
+                     if cell.data_type == "f"]
+            if not found:
+                continue
+            markdown.append(f"## {sheet.title}")
+            for cell in found:
+                content = f"{cell.coordinate}: {cell.value}"
+                markdown.append(f"```formula\n{content}\n```")
+                formulas.append({
+                    "page": None,
+                    "bbox": None,
+                    "label": f"{sheet.title}!{cell.coordinate}",
+                    "content": content,
+                    "source": str(cell.value),
+                })
+    finally:
+        workbook.close()
+    return "\n\n".join(markdown), formulas
 
 
 class ExtractRequest(BaseModel):
@@ -580,8 +941,17 @@ class ExtractRequest(BaseModel):
     # Con annotate_form il motore cloud estrae ANCHE la field-list del modulo nella
     # stessa chiamata (niente strutturatore separato a valle).
     annotate_form: bool = False
-    source_language: str = "italian"
-    output_language: str = "italian"
+    source_language: str
+    output_language: str
+    category: str
+
+
+class FileExtractRequest(BaseModel):
+    file_base64: str
+    filename: str
+    source_language: str
+    output_language: str
+    category: str
 
 
 @app.get("/health")
@@ -608,19 +978,44 @@ def extract(req: ExtractRequest):
     # Milliseconds vs the per-page dots.ocr VLM — and figures are cropped from
     # their embedded bbox, same data: URL format the dots path uses.
     if mode == "text" or (mode == "auto" and _is_digital(data)):
-        markdown, page_count, figs = _docling_extract_document(data)
+        markdown, page_count, figs, tabs, formulas = _docling_extract_document(data)
         return {"text": markdown, "page_count": page_count, "ocr_pages": 0,
-                "figures": figs, "engine": "docling-table"}
+                "figures": figs, "tables": tabs, "formulas": formulas,
+                "engine": "docling-table"}
     # Scansioni: motore scelto dal progetto.
     if motore == "mistral":
-        markdown, page_count, diag = _mistral_extract(
+        markdown, page_count, diag, figs, tabs, formulas = _mistral_extract(
             data, req.mistral_api_key, annota_modulo=bool(req.annotate_form),
-            source_language=req.source_language, output_language=req.output_language)
+            source_language=req.source_language, output_language=req.output_language,
+            category=req.category)
         return {"text": markdown, "page_count": page_count, "ocr_pages": page_count,
+                "figures": figs, "tables": tabs, "formulas": formulas,
                 "engine": "mistral-ocr", "diagnostics": diag}
     # dots.ocr con la RICETTA ~2,5 MP (vedi DOTS_TARGET_PIXELS).
-    markdown, page_count, _figs = _dots_extract(data)
-    return {"text": markdown, "page_count": page_count, "ocr_pages": page_count, "engine": "dots.ocr"}
+    markdown, page_count, figs, tabs, formulas, confidence = _dots_extract(
+        data, req.source_language, req.output_language, req.category
+    )
+    return {"text": markdown, "page_count": page_count, "ocr_pages": page_count,
+            "figures": figs, "tables": tabs, "formulas": formulas,
+            "engine": "dots.ocr", "confidence": confidence}
+
+
+@app.post("/extract-file")
+def extract_file(req: FileExtractRequest):
+    filename = Path(req.filename).name
+    if Path(filename).suffix.lower() not in {".docx", ".xlsx"}:
+        raise HTTPException(status_code=400, detail="extract-file accepts docx and xlsx")
+    data = base64.b64decode(req.file_base64)
+    markdown, figures, tables, formulas = _docling_extract_file(data, filename)
+    return {
+        "text": markdown,
+        "page_count": 0,
+        "ocr_pages": 0,
+        "figures": figures,
+        "tables": tables,
+        "formulas": formulas,
+        "engine": "docling-structured",
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -631,7 +1026,15 @@ def extract(req: ExtractRequest):
 # persisting incrementally with progress + resume. The uploaded PDF is held in a
 # temp file keyed by a content hash.
 # ---------------------------------------------------------------------------
-_BOOKS: dict[str, str] = {}  # book_id -> temp pdf path
+@dataclass(frozen=True)
+class OpenBook:
+    path: str
+    source_language: str
+    output_language: str
+    category: str
+
+
+_BOOKS: dict[str, OpenBook] = {}
 
 
 class BookPageRequest(BaseModel):
@@ -645,12 +1048,15 @@ def book_open(req: ExtractRequest):
 
     data = base64.b64decode(req.pdf_base64)
     book_id = hashlib.sha1(data).hexdigest()[:16]
-    path = _BOOKS.get(book_id)
+    opened = _BOOKS.get(book_id)
+    path = opened.path if opened else ""
     if not path or not os.path.exists(path):
         fd, path = tempfile.mkstemp(suffix=".pdf", prefix="book_")
         with os.fdopen(fd, "wb") as f:
             f.write(data)
-        _BOOKS[book_id] = path
+    _BOOKS[book_id] = OpenBook(
+        path, req.source_language, req.output_language, req.category
+    )
     pdf = pdfium.PdfDocument(path)
     try:
         page_count = len(pdf)
@@ -676,8 +1082,9 @@ def book_page(req: BookPageRequest):
     per-pagina: text layer sufficiente (≥ MIN_TEXTLAYER_CHARS) → PyMuPDF
     istantaneo, altrimenti dots.ocr. Short call so the worker can loop pages
     without hitting an HTTP timeout."""
-    path = _BOOKS.get(req.book_id)
-    if not path or not os.path.exists(path):
+    opened = _BOOKS.get(req.book_id)
+    path = opened.path if opened else ""
+    if not opened or not os.path.exists(path):
         # 410, non 200 con markdown vuoto: il worker DEVE vederlo come errore e
         # riaprire il libro, altrimenti salvava pagine vuote in silenzio dopo un
         # riavvio del server (bug 2026-07-10; _BOOKS è in memoria).
@@ -702,8 +1109,18 @@ def book_page(req: BookPageRequest):
         page.close()
     finally:
         pdf.close()
-    text = _dots_infer(image, temperature=0.0)
-    md, figs = _dots_page_to_md(text, image, req.page)
+    text = _dots_infer(
+        image, temperature=0.0,
+        source_language=opened.source_language,
+        output_language=opened.output_language,
+        category=opened.category,
+    )
+    md, figs, _, _ = _dots_page_to_md(
+        text, image, req.page,
+        source_language=opened.source_language,
+        output_language=opened.output_language,
+        category=opened.category,
+    )
     # /book/page keeps its count contract: the book flow never uses the
     # provenance, and a consumer typed against a number must keep a number.
     return {"markdown": md, "figures": len(figs), "engine": "dots.ocr"}
@@ -711,7 +1128,8 @@ def book_page(req: BookPageRequest):
 
 @app.post("/book/close")
 def book_close(req: BookPageRequest):
-    path = _BOOKS.pop(req.book_id, None)
+    opened = _BOOKS.pop(req.book_id, None)
+    path = opened.path if opened else ""
     if path and os.path.exists(path):
         try:
             os.unlink(path)
@@ -757,7 +1175,8 @@ def book_close(req: BookPageRequest):
 # ---------------------------------------------------------------------------
 CHUNK_TOKENIZER_MODEL = os.getenv("TOKENIZER_MODEL", "google/embeddinggemma-300m")
 CHUNK_MAX_TOKENS = int(os.getenv("CHUNK_MAX_TOKENS", "1933"))
-_chunker = None
+# One chunker per size asked for: building one loads a tokenizer.
+_chunkers: dict[int, object] = {}
 _md_converter: DocumentConverter | None = None
 
 
@@ -784,9 +1203,22 @@ def _get_md_table_serializer_provider():
     return _MdTableProvider()
 
 
-def _get_chunker():
-    global _chunker, _md_converter
-    if _chunker is None:
+def _get_chunker(max_tokens: int = 0):
+    """The chunker, one per size asked for.
+
+    `max_tokens` is a property of the CORPUS and of the embedder that will
+    read it, not of this service: 1900 tokens fills the window and makes a
+    vector that is the average of a whole page, while 400 makes a passage
+    that answers. A caller that has measured its own corpus says so; one
+    that has not gets the default.
+
+    Held per size rather than rebuilt, because building one loads a
+    tokenizer."""
+    global _md_converter
+    wanted = max_tokens or CHUNK_MAX_TOKENS
+    if wanted in _chunkers:
+        return _chunkers[wanted]
+    if True:
         from docling.chunking import HybridChunker
         from docling_core.transforms.chunker.tokenizer.huggingface import HuggingFaceTokenizer
         from transformers import AutoTokenizer
@@ -800,11 +1232,13 @@ def _get_chunker():
                 f"{CHUNK_TOKENIZER_MODEL!r}. Deve essere il tokenizer dell'EMBEDDER "
                 f"(vedi commento sopra); scaricarlo una volta con accesso HF, mai "
                 f"ripiegare su un tokenizer diverso. Causa: {e}") from e
-        tokenizer = HuggingFaceTokenizer(tokenizer=hf_tok, max_tokens=CHUNK_MAX_TOKENS)
-        _chunker = HybridChunker(tokenizer=tokenizer,
-                                 serializer_provider=_get_md_table_serializer_provider())
-        _md_converter = DocumentConverter()  # default backend parses markdown
-    return _chunker
+        tokenizer = HuggingFaceTokenizer(tokenizer=hf_tok, max_tokens=wanted)
+        _chunkers[wanted] = HybridChunker(
+            tokenizer=tokenizer,
+            serializer_provider=_get_md_table_serializer_provider())
+        if _md_converter is None:
+            _md_converter = DocumentConverter()  # default backend parses markdown
+    return _chunkers[wanted]
 
 
 class ChunkRequest(BaseModel):
@@ -812,13 +1246,17 @@ class ChunkRequest(BaseModel):
     document_id: Optional[str] = None
     semantic: Optional[bool] = True
     generate_summaries: Optional[bool] = False
+    # How big a piece may be, in the embedder's own tokens. Zero means the
+    # service's default: a caller that has measured its corpus asks for its
+    # own size, and one that has not is not made to choose.
+    max_tokens: Optional[int] = 0
 
 
 @app.post("/chunk")
 def chunk(req: ChunkRequest):
     if not req.text or not req.text.strip():
         return {"chunks": []}
-    chunker = _get_chunker()
+    chunker = _get_chunker(req.max_tokens or 0)
     # Re-parse the markdown into a DoclingDocument so the chunker respects the
     # structure (headings/tables) instead of splitting flat text.
     fd, path = tempfile.mkstemp(suffix=".md")

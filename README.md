@@ -10,7 +10,7 @@ Questa è la **fonte di verità**: è ciò che viene eseguito.
 | file | porta | modello | venv |
 |---|---|---|---|
 | `docling_extraction_server.py` | 8005 | estrazione PDF (docling + TableFormer) e chunking (`/chunk`) | `.venv-docling` |
-| `reranker_server.py` | 8006, 8007 | `Qwen/Qwen3-Reranker-0.6B` | `.venv` |
+| `reranker_server.py` | 8006 | `Qwen/Qwen3-Reranker-0.6B` | `.venv` |
 | `embedding_server.py` | 8204 | `google/embeddinggemma-300m` | `.venv-embed` |
 
 Gli stack dei tre venv sono incompatibili fra loro e vanno tenuti separati. I venv non
