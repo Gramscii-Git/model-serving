@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PATH</key>
+		<string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+	</dict>
+	<key>KeepAlive</key>
+	<false/>
+	<key>Label</key>
+	<string>it.gramscii.models.qwen38-27b</string>
+	<key>ProcessType</key>
+	<string>Interactive</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/opt/homebrew/bin/llama-server</string>
+		<string>-m</string>
+		<string>/Users/robertomarras/progetti/models/qwen38-27b-gguf/Qwen3.8-27B-UD-Q4_K_XL.gguf</string>
+		<string>--mmproj</string>
+		<string>/Users/robertomarras/progetti/models/qwen38-27b-gguf/mmproj-F16.gguf</string>
+		<string>--host</string>
+		<string>127.0.0.1</string>
+		<string>--port</string>
+		<string>8021</string>
+		<string>-c</string>
+		<string>131072</string>
+		<string>--parallel</string>
+		<string>4</string>
+		<string>-md</string>
+		<string>/Users/robertomarras/progetti/models/qwen3.5-0.8b-gguf/Qwen3.5-0.8B-Q8_0.gguf</string>
+		<string>--spec-draft-n-max</string>
+		<string>8</string>
+		<string>--spec-draft-n-min</string>
+		<string>1</string>
+		<string>-ngl</string>
+		<string>99</string>
+		<string>-fa</string>
+		<string>on</string>
+		<string>--jinja</string>
+		<string>--temp</string>
+		<string>0.7</string>
+		<string>--top-p</string>
+		<string>0.80</string>
+		<string>--top-k</string>
+		<string>20</string>
+		<string>--min-p</string>
+		<string>0.0</string>
+		<string>--presence-penalty</string>
+		<string>1.5</string>
+		<string>--repeat-penalty</string>
+		<string>1.0</string>
+	</array>
+	<key>RunAtLoad</key>
+	<false/>
+	<key>StandardErrorPath</key>
+	<string>/Users/robertomarras/progetti/companion-data/logs/models-qwen38-27b.log</string>
+	<key>StandardOutPath</key>
+	<string>/Users/robertomarras/progetti/companion-data/logs/models-qwen38-27b.log</string>
+	<key>WorkingDirectory</key>
+	<string>/Users/robertomarras/progetti/models/qwen38-27b-gguf</string>
+</dict>
+</plist>

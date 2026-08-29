@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PATH</key>
+		<string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+	</dict>
+	<key>KeepAlive</key>
+	<true/>
+	<key>Label</key>
+	<string>it.gramscii.models.dots-mocr</string>
+	<key>ProcessType</key>
+	<string>Interactive</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/opt/homebrew/bin/llama-server</string>
+		<string>-m</string>
+		<string>/Users/robertomarras/progetti/models/eye-candidates/dots.mocr-gguf/dotsmocr-1.8b-q8_0.gguf</string>
+		<string>--mmproj</string>
+		<string>/Users/robertomarras/progetti/models/eye-candidates/dots.mocr-gguf/mmproj-dotsmocr-q8_0.gguf</string>
+		<string>--host</string>
+		<string>127.0.0.1</string>
+		<string>--port</string>
+		<string>8016</string>
+		<string>-c</string>
+		<string>32768</string>
+		<string>-ngl</string>
+		<string>99</string>
+		<string>--jinja</string>
+		<string>--parallel</string>
+		<string>1</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>StandardErrorPath</key>
+	<string>/Users/robertomarras/progetti/companion-data/logs/models-dots-mocr.log</string>
+	<key>StandardOutPath</key>
+	<string>/Users/robertomarras/progetti/companion-data/logs/models-dots-mocr.log</string>
+	<key>WorkingDirectory</key>
+	<string>/Users/robertomarras/progetti/models/eye-candidates/dots.mocr-gguf</string>
+</dict>
+</plist>
