@@ -1,0 +1,535 @@
+<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chat locale</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Serif:wght@600&display=swap">
+<style>
+:root {
+  --ground: #eef0f4;
+  --surface: #ffffff;
+  --sunken: #e4e7ee;
+  --ink: #171a21;
+  --ink-dim: #5a616e;
+  --ink-faint: #868d9b;
+  --accent: #2547d0;
+  --accent-soft: #dfe4fa;
+  --danger: #a8341f;
+  --rule: #d6dae2;
+  --sans: "IBM Plex Sans", system-ui, sans-serif;
+  --mono: "IBM Plex Mono", ui-monospace, Menlo, monospace;
+  --serif: "IBM Plex Serif", Georgia, serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --ground: #13151b; --surface: #1b1e26; --sunken: #22262f;
+    --ink: #e8eaf0; --ink-dim: #a0a7b5; --ink-faint: #767d8b;
+    --accent: #8ba3ff; --accent-soft: #232a46; --danger: #e58d78; --rule: #2b303b;
+  }
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; }
+body {
+  margin: 0; background: var(--ground); color: var(--ink);
+  font-family: var(--sans); font-size: 15px; line-height: 1.6;
+  -webkit-font-smoothing: antialiased;
+  display: grid; grid-template-columns: 16rem 1fr;
+}
+
+/* ---------- sidebar ---------- */
+aside {
+  background: var(--surface); border-right: 1px solid var(--rule);
+  display: flex; flex-direction: column; min-height: 0;
+}
+.brand {
+  padding: 1rem 1rem .8rem; display: flex; flex-direction: column; gap: .15rem;
+}
+.brand .t { font-family: var(--serif); font-size: 1.05rem; font-weight: 600; }
+.brand .s { font-family: var(--mono); font-size: .68rem; letter-spacing: .1em; text-transform: uppercase; color: var(--ink-faint); }
+.newchat {
+  margin: 0 .7rem .7rem; padding: .5rem .7rem; text-align: left;
+  font-family: var(--sans); font-size: .88rem; color: var(--accent);
+  background: var(--accent-soft); border: none; border-radius: 4px; cursor: pointer;
+}
+.newchat:hover { filter: brightness(.97); }
+#chatlist { flex: 1; overflow-y: auto; padding: 0 .45rem 1rem; display: flex; flex-direction: column; gap: 2px; }
+.item {
+  display: flex; align-items: center; gap: .4rem; padding: .45rem .55rem;
+  border-radius: 4px; cursor: pointer; font-size: .87rem; color: var(--ink-dim);
+}
+.item:hover { background: var(--sunken); }
+.item[aria-current="true"] { background: var(--sunken); color: var(--ink); font-weight: 500; }
+.item .title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.item .kill {
+  border: none; background: none; color: var(--ink-faint); cursor: pointer;
+  font-family: var(--mono); font-size: .9rem; line-height: 1; padding: .1rem .2rem; visibility: hidden;
+}
+.item:hover .kill { visibility: visible; }
+.item .kill:hover { color: var(--danger); }
+.health {
+  padding: .7rem 1rem; border-top: 1px solid var(--rule);
+  font-family: var(--mono); font-size: .7rem; color: var(--ink-faint);
+  display: flex; align-items: center; gap: .45rem;
+}
+.dot { width: .5rem; height: .5rem; border-radius: 50%; background: var(--ink-faint); flex: none; }
+.dot.ok { background: #2e8b57; }
+.dot.no { background: var(--danger); }
+
+/* ---------- main ---------- */
+main { display: flex; flex-direction: column; min-width: 0; min-height: 0; position: relative; }
+#log { flex: 1; overflow-y: auto; padding: 2rem 1.5rem 1rem; display: flex; flex-direction: column; gap: 1.6rem; }
+.wrap { max-width: 46rem; width: 100%; margin: 0 auto; }
+
+.turn { display: flex; flex-direction: column; gap: .45rem; }
+.who {
+  font-family: var(--mono); font-size: .68rem; letter-spacing: .1em;
+  text-transform: uppercase; color: var(--ink-faint);
+}
+.turn.me .who { color: var(--accent); }
+.bubble { white-space: pre-wrap; overflow-wrap: anywhere; }
+.turn.me .bubble { background: var(--surface); padding: .8rem 1rem; border-radius: 4px; }
+.bubble code { font-family: var(--mono); font-size: .88em; background: var(--sunken); padding: .1em .3em; border-radius: 3px; }
+
+.shots { display: flex; flex-wrap: wrap; gap: .4rem; }
+.shots img { height: 4.5rem; width: auto; border-radius: 3px; border: 1px solid var(--rule); }
+.shots .more { font-family: var(--mono); font-size: .72rem; color: var(--ink-faint); align-self: center; }
+
+.empty { color: var(--ink-dim); display: flex; flex-direction: column; gap: .6rem; }
+.empty h1 { font-family: var(--serif); font-size: 1.5rem; font-weight: 600; margin: 0; color: var(--ink); }
+.empty ul { margin: 0; padding-left: 1.1rem; display: flex; flex-direction: column; gap: .3rem; font-size: .92rem; }
+
+/* ---------- composer ---------- */
+.composer { border-top: 1px solid var(--rule); background: var(--surface); padding: .9rem 1.5rem 1.1rem; }
+.queue { display: flex; flex-wrap: wrap; gap: .35rem; margin-bottom: .55rem; }
+.pill {
+  display: flex; align-items: center; gap: .35rem; font-family: var(--mono); font-size: .73rem;
+  background: var(--sunken); color: var(--ink-dim); padding: .25rem .3rem .25rem .55rem; border-radius: 3px;
+}
+.pill button { border: none; background: none; color: var(--ink-faint); cursor: pointer; font-family: var(--mono); padding: 0 .15rem; }
+.pill button:hover { color: var(--danger); }
+.row { display: flex; gap: .6rem; align-items: flex-end; }
+textarea {
+  flex: 1; resize: none; font-family: var(--sans); font-size: .95rem; line-height: 1.55;
+  color: var(--ink); background: var(--sunken); border: none; border-radius: 4px;
+  padding: .7rem .85rem; min-height: 2.9rem; max-height: 14rem;
+}
+textarea:focus-visible, button:focus-visible, .item:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.send, .stop {
+  border: none; border-radius: 4px; padding: .7rem 1.1rem; cursor: pointer;
+  font-family: var(--sans); font-size: .9rem; font-weight: 500; white-space: nowrap;
+}
+.send { background: var(--accent); color: #fff; }
+.send:disabled { opacity: .4; cursor: default; }
+.stop { background: var(--sunken); color: var(--ink); }
+.hint { font-family: var(--mono); font-size: .68rem; color: var(--ink-faint); margin-top: .5rem; display: flex; gap: 1rem; flex-wrap: wrap; }
+
+#drop {
+  position: absolute; inset: 0; display: none; place-items: center; z-index: 5;
+  background: color-mix(in srgb, var(--ground) 88%, transparent);
+  font-family: var(--mono); font-size: .85rem; color: var(--accent);
+}
+#drop.on { display: grid; }
+#drop div { border: 2px dashed var(--accent); border-radius: 6px; padding: 2.5rem 3.5rem; background: var(--surface); }
+
+.err { color: var(--danger); font-size: .88rem; }
+
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+@media (max-width: 44rem) {
+  body { grid-template-columns: 1fr; grid-template-rows: auto 1fr; }
+  aside { flex-direction: row; align-items: center; gap: .5rem; border-right: none; border-bottom: 1px solid var(--rule); padding-right: .7rem; }
+  .brand { padding: .6rem .8rem; }
+  #chatlist { flex-direction: row; overflow-x: auto; overflow-y: hidden; padding: .5rem 0; }
+  .item { white-space: nowrap; }
+  .health { border-top: none; padding: .5rem .6rem; }
+}
+</style>
+</head>
+<body>
+
+<aside>
+  <div class="brand">
+    <span class="t">Chat locale</span>
+    <span class="s">gramscii · workstation</span>
+  </div>
+  <button class="newchat" id="new" type="button">+ nuova conversazione</button>
+  <div id="chatlist"></div>
+  <div class="health"><span class="dot" id="dot"></span><span id="hstatus">controllo…</span></div>
+</aside>
+
+<main>
+  <div id="drop"><div>lascia qui immagini o PDF</div></div>
+
+  <div id="log">
+    <div class="wrap" id="stream"></div>
+  </div>
+
+  <div class="composer">
+    <div class="wrap">
+      <div class="queue" id="queue"></div>
+      <div class="row">
+        <textarea id="box" rows="1" placeholder="Scrivi, oppure trascina un'immagine o un PDF qui dentro"></textarea>
+        <button class="send" id="send" type="button">Invia</button>
+        <button class="stop" id="stop" type="button" hidden>Ferma</button>
+      </div>
+      <div class="hint">
+        <span>invio per mandare · maiusc+invio per andare a capo</span>
+        <span id="counter"></span>
+      </div>
+    </div>
+  </div>
+</main>
+
+<script type="module">
+import * as pdfjs from "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/6.3.289/pdf.min.mjs";
+pdfjs.GlobalWorkerOptions.workerSrc = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/6.3.289/pdf.worker.min.mjs";
+
+// The seat. Change the port here if llama-server runs somewhere else.
+const SEAT = "http://127.0.0.1:8080";
+
+// The card's thinking-coding set, sent in the body where it beats the server's
+// own defaults. A sampling set belongs to one model: do not copy it to another.
+const SAMPLING = {
+  temperature: 0.6, top_p: 0.95, top_k: 20, min_p: 0.0, presence_penalty: 0.0,
+};
+
+// A page wider than this is downscaled before it is sent. Above ~1400px the
+// vision encoder gains nothing and every extra pixel is context spent.
+const PAGE_WIDTH = 1400;
+const STORE = "gramscii.chat.v1";
+
+let system = "";
+let chats = [];
+let active = null;
+let queued = [];
+let running = null;
+
+const $ = (id) => document.getElementById(id);
+const stream = $("stream"), log = $("log"), box = $("box"), queue = $("queue");
+
+/* ---------- persistence: the browser's own store, no database ---------- */
+
+function load() {
+  try {
+    const raw = localStorage.getItem(STORE);
+    if (raw) { const d = JSON.parse(raw); chats = d.chats || []; active = d.active || null; }
+  } catch { chats = []; active = null; }
+  if (!chats.length) newChat(); else if (!chats.find(c => c.id === active)) active = chats[0].id;
+}
+
+function save() {
+  try { localStorage.setItem(STORE, JSON.stringify({ chats, active })); }
+  catch { /* private window, or the images filled the quota: the chat still works, it just will not survive a reload */ }
+}
+
+function newChat() {
+  const chat = { id: String(Date.now()), title: "Nuova conversazione", turns: [] };
+  chats.unshift(chat); active = chat.id; save(); return chat;
+}
+
+const current = () => chats.find(c => c.id === active);
+
+/* ---------- files in, images out ---------- */
+
+function readAsDataURL(file) {
+  return new Promise((ok, no) => {
+    const r = new FileReader();
+    r.onload = () => ok(r.result);
+    r.onerror = () => no(new Error("non riesco a leggere " + file.name));
+    r.readAsDataURL(file);
+  });
+}
+
+// llama.cpp reads images, not PDFs. Every page becomes one image, in order,
+// so a table split across two pages still arrives as one document.
+async function pdfToPages(file) {
+  const data = new Uint8Array(await file.arrayBuffer());
+  const doc = await pdfjs.getDocument({ data }).promise;
+  const out = [];
+  for (let n = 1; n <= doc.numPages; n++) {
+    const page = await doc.getPage(n);
+    const base = page.getViewport({ scale: 1 });
+    const viewport = page.getViewport({ scale: Math.min(2, PAGE_WIDTH / base.width) });
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.round(viewport.width);
+    canvas.height = Math.round(viewport.height);
+    await page.render({ canvasContext: canvas.getContext("2d"), viewport, canvas }).promise;
+    out.push({ name: `${file.name} — pagina ${n} di ${doc.numPages}`, url: canvas.toDataURL("image/jpeg", 0.85) });
+  }
+  return out;
+}
+
+async function accept(files) {
+  for (const file of files) {
+    try {
+      if (file.type === "application/pdf" || file.name.toLowerCase().endsWith(".pdf")) {
+        queued.push(...await pdfToPages(file));
+      } else if (file.type.startsWith("image/")) {
+        queued.push({ name: file.name, url: await readAsDataURL(file) });
+      } else {
+        note(`${file.name} non è un'immagine né un PDF, quindi il modello non può vederlo.`);
+      }
+    } catch (e) { note(e.message); }
+  }
+  drawQueue();
+}
+
+function drawQueue() {
+  queue.textContent = "";
+  queued.forEach((f, i) => {
+    const pill = document.createElement("span");
+    pill.className = "pill";
+    pill.append(f.name);
+    const x = document.createElement("button");
+    x.type = "button"; x.textContent = "×"; x.title = "togli";
+    x.onclick = () => { queued.splice(i, 1); drawQueue(); };
+    pill.append(x);
+    queue.append(pill);
+  });
+  $("counter").textContent = queued.length ? `${queued.length} immagini in coda` : "";
+}
+
+/* ---------- drawing the conversation ---------- */
+
+function drawList() {
+  const list = $("chatlist");
+  list.textContent = "";
+  for (const chat of chats) {
+    const row = document.createElement("div");
+    row.className = "item";
+    row.tabIndex = 0;
+    row.setAttribute("aria-current", String(chat.id === active));
+    const t = document.createElement("span");
+    t.className = "title"; t.textContent = chat.title;
+    const kill = document.createElement("button");
+    kill.className = "kill"; kill.type = "button"; kill.textContent = "×"; kill.title = "elimina";
+    kill.onclick = (e) => {
+      e.stopPropagation();
+      chats = chats.filter(c => c.id !== chat.id);
+      if (!chats.length) newChat(); else if (active === chat.id) active = chats[0].id;
+      save(); drawList(); drawLog();
+    };
+    row.append(t, kill);
+    const open = () => { active = chat.id; save(); drawList(); drawLog(); };
+    row.onclick = open;
+    row.onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); open(); } };
+    list.append(row);
+  }
+}
+
+function turnNode(turn) {
+  const el = document.createElement("div");
+  el.className = "turn " + (turn.role === "user" ? "me" : "it");
+  const who = document.createElement("div");
+  who.className = "who";
+  who.textContent = turn.role === "user" ? "Malick" : "Qwen3.6-35B-A3B";
+  el.append(who);
+  if (turn.images && turn.images.length) {
+    const shots = document.createElement("div");
+    shots.className = "shots";
+    turn.images.slice(0, 6).forEach(src => {
+      const img = document.createElement("img");
+      img.src = src; img.alt = ""; shots.append(img);
+    });
+    if (turn.images.length > 6) {
+      const more = document.createElement("span");
+      more.className = "more"; more.textContent = `+${turn.images.length - 6}`;
+      shots.append(more);
+    }
+    el.append(shots);
+  }
+  const bubble = document.createElement("div");
+  bubble.className = "bubble";
+  bubble.textContent = turn.text;
+  el.append(bubble);
+  return el;
+}
+
+function drawLog() {
+  stream.textContent = "";
+  const chat = current();
+  if (!chat.turns.length) {
+    const e = document.createElement("div");
+    e.className = "empty";
+    const h = document.createElement("h1");
+    h.textContent = "Il modello gira sulla tua macchina.";
+    const p = document.createElement("p");
+    p.textContent = "Niente di quello che scrivi o trascini qui esce da questo computer.";
+    const ul = document.createElement("ul");
+    ["Trascina un PDF: ogni pagina diventa un'immagine, in ordine.",
+     "Trascina uno schema o una foto di appunti e chiedi cosa c'è scritto.",
+     "Le conversazioni restano in questo browser. Nessun database, nessun server."]
+      .forEach(t => { const li = document.createElement("li"); li.textContent = t; ul.append(li); });
+    e.append(h, p, ul);
+    stream.append(e);
+    return;
+  }
+  chat.turns.forEach(t => stream.append(turnNode(t)));
+  log.scrollTop = log.scrollHeight;
+}
+
+function note(text) {
+  const p = document.createElement("p");
+  p.className = "err"; p.textContent = text;
+  stream.append(p);
+  log.scrollTop = log.scrollHeight;
+}
+
+/* ---------- the request ---------- */
+
+function wire(chat) {
+  const messages = [{ role: "system", content: system }];
+  for (const turn of chat.turns) {
+    if (turn.role === "assistant") { messages.push({ role: "assistant", content: turn.text }); continue; }
+    const parts = [];
+    (turn.names || []).forEach((name, i) => {
+      parts.push({ type: "text", text: name });
+      parts.push({ type: "image_url", image_url: { url: turn.images[i] } });
+    });
+    if (turn.text) parts.push({ type: "text", text: turn.text });
+    messages.push({ role: "user", content: parts.length > 1 || turn.images?.length ? parts : turn.text });
+  }
+  return messages;
+}
+
+async function send() {
+  const text = box.value.trim();
+  if (!text && !queued.length) return;
+  const chat = current();
+
+  chat.turns.push({
+    role: "user", text,
+    images: queued.map(f => f.url),
+    names: queued.map(f => f.name),
+  });
+  if (chat.title === "Nuova conversazione") {
+    chat.title = (text || queued[0]?.name || "Documento").slice(0, 42);
+  }
+  queued = []; box.value = ""; box.style.height = "auto";
+  drawQueue(); drawList(); drawLog(); save();
+
+  const reply = { role: "assistant", text: "" };
+  chat.turns.push(reply);
+  const node = turnNode(reply);
+  stream.append(node);
+  const bubble = node.querySelector(".bubble");
+  bubble.textContent = "…";
+
+  $("send").disabled = true; $("stop").hidden = false;
+  running = new AbortController();
+
+  try {
+    const res = await fetch(SEAT + "/v1/chat/completions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      signal: running.signal,
+      body: JSON.stringify({
+        model: "local", stream: true, messages: wire(chat), ...SAMPLING,
+      }),
+    });
+    if (!res.ok) throw new Error(`il server ha risposto ${res.status}. ${await res.text()}`);
+
+    const reader = res.body.getReader();
+    const decode = new TextDecoder();
+    let buffer = "", first = true;
+
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decode.decode(value, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = lines.pop();
+      for (const line of lines) {
+        if (!line.startsWith("data: ")) continue;
+        const payload = line.slice(6).trim();
+        if (payload === "[DONE]") continue;
+        let piece;
+        try { piece = JSON.parse(payload); } catch { continue; }
+        const bit = piece.choices?.[0]?.delta?.content;
+        if (!bit) continue;
+        if (first) { bubble.textContent = ""; first = false; }
+        reply.text += bit;
+        bubble.textContent = reply.text;
+        log.scrollTop = log.scrollHeight;
+      }
+    }
+    if (first) bubble.textContent = "(il modello non ha risposto niente)";
+  } catch (e) {
+    if (e.name === "AbortError") {
+      reply.text += "\n\n[fermato]";
+      bubble.textContent = reply.text;
+    } else {
+      bubble.textContent = reply.text || "";
+      note(`Non sono riuscito a parlare col modello: ${e.message}`);
+      note(`Controlla che llama-server risponda su ${SEAT}. Nel terminale: curl ${SEAT}/health`);
+    }
+  } finally {
+    running = null;
+    $("send").disabled = false; $("stop").hidden = true;
+    save(); box.focus();
+  }
+}
+
+/* ---------- is the seat alive ---------- */
+
+async function health() {
+  const dot = $("dot"), label = $("hstatus");
+  try {
+    const r = await fetch(SEAT + "/health", { cache: "no-store" });
+    if (!r.ok) throw new Error(String(r.status));
+    dot.className = "dot ok";
+    label.textContent = "modello connesso";
+  } catch {
+    dot.className = "dot no";
+    label.textContent = "modello non raggiungibile";
+  }
+}
+
+/* ---------- wiring ---------- */
+
+$("new").onclick = () => { newChat(); drawList(); drawLog(); box.focus(); };
+$("send").onclick = send;
+$("stop").onclick = () => running?.abort();
+
+box.addEventListener("input", () => {
+  box.style.height = "auto";
+  box.style.height = Math.min(box.scrollHeight, 224) + "px";
+});
+box.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }
+});
+box.addEventListener("paste", (e) => {
+  const files = [...(e.clipboardData?.files || [])];
+  if (files.length) { e.preventDefault(); accept(files); }
+});
+
+let depth = 0;
+const drop = $("drop");
+addEventListener("dragenter", (e) => { e.preventDefault(); if (++depth === 1) drop.classList.add("on"); });
+addEventListener("dragover", (e) => e.preventDefault());
+addEventListener("dragleave", () => { if (--depth <= 0) { depth = 0; drop.classList.remove("on"); } });
+addEventListener("drop", (e) => {
+  e.preventDefault(); depth = 0; drop.classList.remove("on");
+  accept([...(e.dataTransfer?.files || [])]);
+});
+
+(async function start() {
+  try {
+    const r = await fetch("../prompts/system.md", { cache: "no-store" });
+    if (!r.ok) throw new Error(String(r.status));
+    system = (await r.text()).replace(/^# System prompt\s*/, "").trim();
+  } catch {
+    system = "You are a local assistant. Write in Italian.";
+  }
+  load(); drawList(); drawLog(); drawQueue(); health();
+  setInterval(health, 20000);
+  box.focus();
+  if (!system.includes("aerospace")) {
+    note("Non ho trovato prompts/system.md, quindi sto usando un prompt di ripiego. Apri la pagina da un server locale, non con doppio clic: nel terminale, dalla cartella workstation/, lancia  python3 -m http.server 8000  e vai su http://localhost:8000/chat/");
+  }
+})();
+</script>
+</body>
+</html>

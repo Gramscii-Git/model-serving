@@ -30,6 +30,12 @@ Il tetto di `HybridChunker` vale sul corpo del chunk, non sul testo finale invia
 all'embedder: con titoli lunghi la differenza fa sforare il contesto, e l'embedder
 tronca in silenzio.
 
+## Workstation
+
+`workstation/` non riguarda questa macchina: è come far girare un modello grande su una
+workstation con scheda NVIDIA e poca RAM, e una chat locale per usarlo con immagini e
+PDF. Nato per la macchina di Malick, vale per qualsiasi 8 GB di VRAM.
+
 ## Copia per il deploy Linux
 
 `gramscii/launcher/model-serving/` contiene una copia dei tre server per il deploy Linux.
